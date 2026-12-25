@@ -141,8 +141,8 @@ jobs:
         env:
           IMAGE: ${{ steps.manifest.outputs.image }}
           TAG: ${{ steps.manifest.outputs.tag }}
-          DIGEST: ${{ steps.publish.outputs.digest }}
         run: |
+          DIGEST="$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{.Manifest.Digest}}')"
           test -n "$DIGEST"
           printf '### Published image\n\n- Tag: `%s:%s`\n- Pull by digest: `%s@%s`\n- Deployment: not performed\n' \
             "$IMAGE" "$TAG" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
