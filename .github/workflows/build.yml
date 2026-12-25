@@ -1,0 +1,148 @@
+name: Build Hermes image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      manifest:
+        description: Manifest path, for example manifests/v1.1.0.yaml
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      manifests: ${{ steps.select.outputs.manifests }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: select
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          INPUT_MANIFEST: ${{ inputs.manifest }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch':
+              paths = [os.environ['INPUT_MANIFEST']]
+          else:
+              before = os.environ['BEFORE_SHA']
+              if not re.fullmatch(r'[0-9a-f]{40}', before):
+                  raise SystemExit('Invalid prior commit in push event')
+              if before == '0' * 40:
+                  before = subprocess.check_output(
+                      ['git', 'hash-object', '-w', '-t', 'tree', '--stdin'], input=b'',
+                  ).decode().strip()
+              changed = subprocess.check_output([
+                  'git', 'diff', '--no-renames', '--diff-filter=A', '--name-only', '-z',
+                  before, os.environ['GITHUB_SHA'], '--', ':(glob)manifests/*.yaml',
+              ], text=True)
+              paths = changed.split('\0')[:-1]
+          for path in paths:
+              if not re.fullmatch(r'manifests/v[0-9]+\.[0-9]+\.[0-9]+\.yaml', path):
+                  raise SystemExit(f'Invalid manifest path: {path!r}')
+              if Path(path).is_symlink() or not Path(path).is_file():
+                  raise SystemExit(f'Manifest must be a regular file: {path}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print('manifests=' + json.dumps(paths), file=output)
+          PY
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.manifests != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest: ${{ fromJSON(needs.discover.outputs.manifests) }}
+    concurrency:
+      group: publish-${{ matrix.manifest }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install YAML parser
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends python3-yaml
+      - name: Validate manifest and extract pinned Dockerfile
+        id: manifest
+        env:
+          MANIFEST: ${{ matrix.manifest }}
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          import yaml
+
+          path = Path(os.environ['MANIFEST'])
+          entries = yaml.compose(path.read_text(encoding='utf-8'), Loader=yaml.SafeLoader)
+          if not isinstance(entries, yaml.MappingNode):
+              raise SystemExit('Expected a YAML mapping')
+          if any(node.tag != 'tag:yaml.org,2002:str' for pair in entries.value for node in pair):
+              raise SystemExit('Expected string keys and values')
+          data = {key.value: value.value for key, value in entries.value}
+          if len(entries.value) != 4 or set(data) != {'upstream_image', 'dockerfile_commit', 'image', 'tag'}:
+              raise SystemExit('Expected exactly upstream_image, dockerfile_commit, image, and tag')
+          upstream, commit, image, tag = (data[key] for key in ('upstream_image', 'dockerfile_commit', 'image', 'tag'))
+          if image != 'ghcr.io/heliosquasar/hermes-agent' or tag != path.stem:
+              raise SystemExit('Destination must be the Hermes GHCR package with the manifest version tag')
+          if not re.fullmatch(r'nousresearch/hermes-agent:' + re.escape(tag) + r'@sha256:[0-9a-f]{64}', upstream):
+              raise SystemExit('Upstream image must match the manifest version and be digest-pinned')
+          if not re.fullmatch(r'[0-9a-f]{40}', commit) or commit == os.environ['GITHUB_SHA']:
+              raise SystemExit('Expected a full SHA for an earlier Dockerfile commit')
+          subprocess.run(['git', 'merge-base', '--is-ancestor', commit, os.environ['GITHUB_SHA']], check=True)
+          recipe = Path(os.environ['RUNNER_TEMP']) / 'recipe'
+          recipe.mkdir()
+          (recipe / 'Dockerfile').write_bytes(subprocess.check_output(['git', 'show', f'{commit}:Dockerfile']))
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print(f'upstream={upstream}\nimage={image}\ntag={tag}', file=output)
+          PY
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - name: Log in to GHCR
+        uses: docker/login-action@184bdaa0721073962dff0199f1fb9940f07167d1 # v3.5.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish
+        id: publish
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: ${{ runner.temp }}/recipe
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.manifest.outputs.image }}:${{ steps.manifest.outputs.tag }}
+          build-args: UPSTREAM_IMAGE=${{ steps.manifest.outputs.upstream }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+      - name: Report published image digest
+        env:
+          IMAGE: ${{ steps.manifest.outputs.image }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          test -n "$DIGEST"
+          printf '### Published image\n\n- Tag: `%s:%s`\n- Pull by digest: `%s@%s`\n- Deployment: not performed\n' \
+            "$IMAGE" "$TAG" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
