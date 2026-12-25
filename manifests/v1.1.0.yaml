@@ -1,0 +1,4 @@
+upstream_image: nousresearch/hermes-agent:v1.1.0@sha256:33935c28e77a282086c6e976adb9887221b846fa7f8ef775a93b8b5d47f0c84e
+dockerfile_commit: 'f2e354e3ef27107afbecf7c8694f35a0d21dd14e'
+image: ghcr.io/heliosquasar/hermes-agent
+tag: v1.1.0
