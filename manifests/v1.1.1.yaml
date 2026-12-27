@@ -2,3 +2,5 @@ upstream_image: nousresearch/hermes-agent:v1.1.1@sha256:ddd4943cdf27b97202d3d045
 dockerfile_commit: 'f2e354e3ef27107afbecf7c8694f35a0d21dd14e'
 image: ghcr.io/heliosquasar/hermes-agent
 tag: v1.1.1
+platforms: [linux/amd64, linux/arm64]
+reuse-amd64: sha256:6df63615fa37820742b69063acb633c9ff6c905b4b105ccc2bcb36d91d42a9ce

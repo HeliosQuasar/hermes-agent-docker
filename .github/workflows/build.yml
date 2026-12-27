@@ -101,12 +101,35 @@ jobs:
           entries = yaml.compose(path.read_text(encoding='utf-8'), Loader=yaml.SafeLoader)
           if not isinstance(entries, yaml.MappingNode):
               raise SystemExit('Expected a YAML mapping')
-          if any(node.tag != 'tag:yaml.org,2002:str' for pair in entries.value for node in pair):
-              raise SystemExit('Expected string keys and values')
-          data = {key.value: value.value for key, value in entries.value}
-          if len(entries.value) != 4 or set(data) != {'upstream_image', 'dockerfile_commit', 'image', 'tag'}:
-              raise SystemExit('Expected exactly upstream_image, dockerfile_commit, image, and tag')
-          upstream, commit, image, tag = (data[key] for key in ('upstream_image', 'dockerfile_commit', 'image', 'tag'))
+          string = 'tag:yaml.org,2002:str'
+          required = ('upstream_image', 'dockerfile_commit', 'image', 'tag')
+          allowed = set(required) | {'platforms', 'reuse-amd64'}
+          data = {}
+          for key, value in entries.value:
+              if key.tag != string or key.value not in allowed or key.value in data:
+                  raise SystemExit('Unexpected or duplicate manifest key')
+              data[key.value] = value
+          if any(key not in data or data[key].tag != string for key in required):
+              raise SystemExit('Expected string upstream_image, dockerfile_commit, image, and tag')
+          upstream, commit, image, tag = (data[key].value for key in required)
+          supported = {'linux/amd64', 'linux/arm64'}
+          platforms = ['linux/amd64']
+          if 'platforms' in data:
+              node = data['platforms']
+              if (node.tag != 'tag:yaml.org,2002:seq' or not node.value
+                      or any(item.tag != string or item.value not in supported for item in node.value)):
+                  raise SystemExit('platforms must be a non-empty list of linux/amd64 or linux/arm64')
+              platforms = [item.value for item in node.value]
+              if len(platforms) != len(set(platforms)):
+                  raise SystemExit('platforms must not contain duplicates')
+          reuse_index = ''
+          if 'reuse-amd64' in data:
+              node = data['reuse-amd64']
+              if node.tag != string or not re.fullmatch(r'sha256:[0-9a-f]{64}', node.value):
+                  raise SystemExit('reuse-amd64 must be an index SHA-256 digest, not an image reference')
+              if set(platforms) != supported:
+                  raise SystemExit('reuse-amd64 requires both linux/amd64 and linux/arm64')
+              reuse_index = node.value
           if image != 'ghcr.io/heliosquasar/hermes-agent' or tag != path.stem:
               raise SystemExit('Destination must be the Hermes GHCR package with the manifest version tag')
           if not re.fullmatch(r'nousresearch/hermes-agent:' + re.escape(tag) + r'@sha256:[0-9a-f]{64}', upstream):
@@ -119,7 +142,13 @@ jobs:
           (recipe / 'Dockerfile').write_bytes(subprocess.check_output(['git', 'show', f'{commit}:Dockerfile']))
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               print(f'upstream={upstream}\nimage={image}\ntag={tag}', file=output)
+              print(f'platforms={",".join(platforms)}\nreuse_index={reuse_index}', file=output)
           PY
+      - name: Set up QEMU for ARM64
+        if: contains(steps.manifest.outputs.platforms, 'linux/arm64')
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          platforms: arm64
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
       - name: Log in to GHCR
         uses: docker/login-action@184bdaa0721073962dff0199f1fb9940f07167d1 # v3.5.0
@@ -128,21 +157,187 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and publish
+        if: steps.manifest.outputs.reuse_index == ''
         id: publish
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
           context: ${{ runner.temp }}/recipe
-          platforms: linux/amd64
+          platforms: ${{ steps.manifest.outputs.platforms }}
           push: true
           tags: ${{ steps.manifest.outputs.image }}:${{ steps.manifest.outputs.tag }}
           build-args: UPSTREAM_IMAGE=${{ steps.manifest.outputs.upstream }}
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+      - name: Validate existing AMD64 index and tag
+        id: reuse
+        if: steps.manifest.outputs.reuse_index != ''
+        env:
+          IMAGE: ${{ steps.manifest.outputs.image }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+          REUSE_INDEX: ${{ steps.manifest.outputs.reuse_index }}
+        run: |
+          cat > "$RUNNER_TEMP/reuse.py" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          INDEX_TYPES = {'application/vnd.oci.image.index.v1+json',
+                         'application/vnd.docker.distribution.manifest.list.v2+json'}
+          IMAGE_TYPES = {'application/vnd.oci.image.manifest.v1+json',
+                         'application/vnd.docker.distribution.manifest.v2+json'}
+          CLI = ['docker', 'buildx', 'imagetools']
+
+          def digest(raw):
+              return 'sha256:' + hashlib.sha256(raw).hexdigest()
+
+          def inspect(ref):
+              return subprocess.check_output(CLI + ['inspect', '--raw', ref])
+
+          def pinned(ref, expected):
+              raw = inspect(ref)
+              if digest(raw) != expected:
+                  raise SystemExit(f'Remote content does not match {ref}')
+              return raw
+
+          def check_index(raw, expected):
+              index = json.loads(raw)
+              if index.get('schemaVersion') != 2 or index.get('mediaType') not in INDEX_TYPES:
+                  raise SystemExit('Expected an OCI index or Docker manifest list')
+              runnable, attestations, seen = {}, {}, set()
+              for entry in index['manifests']:
+                  child = entry['digest']
+                  if (entry.get('mediaType') not in IMAGE_TYPES or child in seen
+                          or not re.fullmatch(r'sha256:[0-9a-f]{64}', child)):
+                      raise SystemExit(f'Invalid index descriptor: {entry}')
+                  seen.add(child)
+                  platform = entry['platform']
+                  key = (platform['os'], platform['architecture'], platform.get('variant', ''))
+                  annotations = entry.get('annotations', {})
+                  ref_type = annotations.get('vnd.docker.reference.type')
+                  if key == ('unknown', 'unknown', '') and ref_type == 'attestation-manifest':
+                      attestations[child] = annotations['vnd.docker.reference.digest']
+                      continue
+                  if (key not in {('linux', 'amd64', ''), ('linux', 'arm64', ''), ('linux', 'arm64', 'v8')}
+                          or key[1] in runnable or ref_type is not None):
+                      raise SystemExit(f'Unexpected runnable descriptor: {entry}')
+                  runnable[key[1]] = child
+              if set(runnable) != expected or not set(attestations.values()) <= set(runnable.values()):
+                  raise SystemExit(f'Expected platforms {sorted(expected)} and their attestations; found {runnable}')
+              return runnable, attestations
+
+          image, tag, reuse = (os.environ[key] for key in ('IMAGE', 'TAG', 'REUSE_INDEX'))
+          target, old = f'{image}:{tag}', f'{image}@{reuse}'
+
+          def require_current_tag():
+              if digest(inspect(target)) != reuse:
+                  raise SystemExit(f'{target} no longer points at {reuse}; refusing to replace it')
+
+          amd, old_attestations = check_index(pinned(old, reuse), {'amd64'})
+          known_reuse = {
+              'sha256:6df63615fa37820742b69063acb633c9ff6c905b4b105ccc2bcb36d91d42a9ce':
+              'sha256:a62e062f3cef98d8d9c1ba90e334fd7f5376f24f6ead85debcf4d6d7b0682322',
+          }
+          if reuse in known_reuse and amd['amd64'] != known_reuse[reuse]:
+              raise SystemExit('Pinned source index has an unexpected AMD64 child')
+          if sys.argv[1] == 'preflight':
+              require_current_tag()
+              print(f'Reusing linux/amd64 child {amd["amd64"]} from {old}')
+          elif sys.argv[1] == 'publish':
+              arm_index = os.environ['ARM_INDEX']
+              if not re.fullmatch(r'sha256:[0-9a-f]{64}', arm_index):
+                  raise SystemExit('Missing or invalid staged ARM64 index digest')
+              new = f'{image}@{arm_index}'
+              arm, new_attestations = check_index(pinned(new, arm_index), {'arm64'})
+              arm_ref = f'{image}@{arm["arm64"]}'
+              arm_config = json.loads(pinned(arm_ref, arm['arm64']))['config']['digest']
+              if arm_config != os.environ['ARM_CONFIG']:
+                  raise SystemExit('Staged ARM64 image config does not match the smoke-tested image')
+
+              create = CLI + ['create']
+              candidate = subprocess.check_output(create + ['--dry-run', old, new]).removesuffix(b'\n')
+              combined = check_index(candidate, {'amd64', 'arm64'})
+              if combined != (amd | arm, old_attestations | new_attestations):
+                  raise SystemExit('Dry-run changed the expected child digests or attestations')
+              require_current_tag()
+              subprocess.check_call(create + ['--tag', target, old, new])
+              published = digest(inspect(target))
+              if published != digest(candidate):
+                  raise SystemExit(f'{target} did not resolve to the verified index after publication')
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+                  print(f'digest={published}', file=output)
+          else:
+              raise SystemExit('Expected preflight or publish mode')
+          PY
+          python3 "$RUNNER_TEMP/reuse.py" preflight
+      - name: Build and load ARM64 for smoke testing
+        if: steps.manifest.outputs.reuse_index != ''
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: ${{ runner.temp }}/recipe
+          platforms: linux/arm64
+          load: true
+          provenance: false
+          tags: hermes-arm64-smoke:local
+          build-args: UPSTREAM_IMAGE=${{ steps.manifest.outputs.upstream }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+      - name: Smoke-test ARM64 before any push
+        id: smoke
+        if: steps.manifest.outputs.reuse_index != ''
+        env:
+          TAG: ${{ steps.manifest.outputs.tag }}
+        run: |
+          image=hermes-arm64-smoke:local
+          args=(--rm --platform linux/arm64 --network none --pull never)
+          version="$(docker run "${args[@]}" "$image" --version)"
+          printf '%s\n' "$version"
+          grep -E "^Hermes Agent ${TAG//./\\.}([[:space:]]|$)" <<< "$version"
+          test "$(docker run "${args[@]}" --entrypoint uname "$image" -m)" = aarch64
+          docker run -i "${args[@]}" --entrypoint /opt/hermes/.venv/bin/python "$image" - <<'PY'
+          import json
+          from pathlib import Path
+
+          extras = json.loads(Path('/opt/hermes/tools/facts.json').read_text())['packages']['venv']['extras']
+          if not isinstance(extras, list) or 'neutts' in extras:
+              raise SystemExit('Expected a facts extras list without neutts')
+          PY
+          config="$(docker image inspect "$image" --format '{{.Id}}')"
+          [[ "$config" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'config=%s\n' "$config" >> "$GITHUB_OUTPUT"
+      - name: Push ARM64 by digest only
+        id: arm
+        if: steps.manifest.outputs.reuse_index != ''
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          # Same inputs and builder as the loaded build: reuse the job-local BuildKit cache.
+          context: ${{ runner.temp }}/recipe
+          platforms: linux/arm64
+          provenance: mode=min
+          outputs: type=image,name=${{ steps.manifest.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          build-args: UPSTREAM_IMAGE=${{ steps.manifest.outputs.upstream }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+      - name: Assemble and verify both platforms
+        id: assemble
+        if: steps.manifest.outputs.reuse_index != ''
+        env:
+          IMAGE: ${{ steps.manifest.outputs.image }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+          REUSE_INDEX: ${{ steps.manifest.outputs.reuse_index }}
+          ARM_INDEX: ${{ steps.arm.outputs.digest }}
+          ARM_CONFIG: ${{ steps.smoke.outputs.config }}
+        run: python3 "$RUNNER_TEMP/reuse.py" publish
       - name: Report published image digest
         env:
           IMAGE: ${{ steps.manifest.outputs.image }}
           TAG: ${{ steps.manifest.outputs.tag }}
+          REUSE_INDEX: ${{ steps.manifest.outputs.reuse_index }}
+          VERIFIED_DIGEST: ${{ steps.assemble.outputs.digest }}
         run: |
-          DIGEST="$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{.Manifest.Digest}}')"
+          DIGEST="$VERIFIED_DIGEST"
+          if [[ -z "$REUSE_INDEX" ]]; then
+            DIGEST="$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{.Manifest.Digest}}')"
+          fi
           test -n "$DIGEST"
           printf '### Published image\n\n- Tag: `%s:%s`\n- Pull by digest: `%s@%s`\n- Deployment: not performed\n' \
             "$IMAGE" "$TAG" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"

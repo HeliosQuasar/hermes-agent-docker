@@ -15,6 +15,8 @@ tag: v1.1.0
 
 The manifest is added in a commit after the Dockerfile commit it names. The workflow verifies that the named commit is an ancestor of the manifest revision, and takes the Dockerfile from that exact commit. The repository's Dockerfile is intentionally parameterized; the manifest is the source of the upstream digest and output tag.
 
+`platforms` is an optional non-empty YAML list of distinct `linux/amd64` and/or `linux/arm64` values. Omit it for the original AMD64-only build. To build both platforms from scratch, list both and omit `reuse-amd64`.
+
 ## Publishing
 
 - Adding one or more new manifests to `main` builds and publishes each added manifest independently.
@@ -23,6 +25,12 @@ The manifest is added in a commit after the Dockerfile commit it names. The work
 - Publishing never deploys the image or changes Portainer.
 
 The package is intended to be public at `ghcr.io/heliosquasar/hermes-agent`. GitHub may require its visibility to be changed to public once in the package settings after its first successful publication.
+
+### Adding ARM64 to an existing AMD64 tag
+
+With both platforms selected, `reuse-amd64` can pin an existing AMD64-only index as a bare `sha256:` digest in the same GHCR repository. For `v1.1.1` the pinned index supplies AMD64 child `sha256:a62e062f3cef98d8d9c1ba90e334fd7f5376f24f6ead85debcf4d6d7b0682322`; CI does not rebuild it. CI builds and loads ARM64, checks `--version`, `uname -m`, and the absence of `neutts` in facts, then uses the same builder cache to push ARM64 by digest without moving the version tag. It checks the pushed ARM64 config against the smoke-tested image, dry-runs assembly from both immutable indexes, verifies the two child digests and attestations, then publishes and reads back the combined index.
+
+Reuse only proceeds if the version tag still points to `reuse-amd64`, with a second check immediately before publishing. The check is not an atomic registry lock; avoid changing the tag from outside the workflow during publication. Once the tag has moved, a rerun with the original reuse pin fails closed. If a run fails at or after publication, check the tag before retrying. An unsuccessful run can leave an untagged ARM64 index in GHCR. Editing an existing manifest still requires a deliberate workflow dispatch.
 
 ## First setup
 
